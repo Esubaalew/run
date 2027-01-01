@@ -1345,7 +1345,9 @@ impl ReplState {
         };
         if let Ok(cfg) = load_repl_config() {
             if let Some(v) = cfg.get("detect") {
-                state.detect_enabled = matches!(v.to_lowercase().as_str(), "on" | "true" | "1");
+                // Persisted settings may turn detection off, but an explicit
+                // CLI choice (language or --no-detect) takes precedence.
+                state.detect_enabled &= matches!(v.to_lowercase().as_str(), "on" | "true" | "1");
             }
             if let Some(v) = cfg.get("xmode") {
                 state.xmode = match v.to_lowercase().as_str() {

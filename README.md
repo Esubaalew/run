@@ -222,7 +222,7 @@ cd run
 cargo install --path .
 ```
 
-> This builds the run binary using your active Rust toolchain. The project targets Rust 1.70 or newer.
+> This builds the run binary using your active Rust toolchain. Use a current stable Rust toolchain with Rust 2024 edition support (Rust 1.85 or newer; dependencies may require a newer version).
 
 </details>
 
@@ -241,13 +241,15 @@ brew install --formula https://github.com/Esubaalew/run/releases/latest/download
 <summary><strong>Debian / Ubuntu</strong></summary>
 
 ```bash
-ARCH=${ARCH:-amd64}
-DEB_FILE=$(curl -s https://api.github.com/repos/Esubaalew/run/releases/latest \
-  | grep -oE "run_[0-9.]+_${ARCH}\\.deb" | head -n 1)
-curl -LO "https://github.com/Esubaalew/run/releases/latest/download/${DEB_FILE}"
-curl -LO "https://github.com/Esubaalew/run/releases/latest/download/${DEB_FILE}.sha256"
-sha256sum --check "${DEB_FILE}.sha256"
-sudo apt install "./${DEB_FILE}"
+# Debian / Ubuntu (amd64), using the v0.10.0 release.
+release=https://github.com/Esubaalew/run/releases/download/v0.10.0
+package=run-kit_0.10.0-1_amd64.deb
+
+# Run in a clean directory. Install only if both downloads and verification succeed.
+curl -fLSs "$release/$package" -o "$package" &&
+curl -fLSs "$release/run-deb.sha256" -o run-deb.sha256 &&
+sha256sum --check run-deb.sha256 &&
+sudo apt install "./$package"
 ```
 
 </details>
@@ -460,6 +462,13 @@ for i in range(10):
 ```
 
 ### Variable Persistence & Language Switching
+
+Python runs each input once in a persistent interpreter. If an evaluation exceeds
+`--timeout`, Run stops the interpreter and clears its in-memory session state;
+the next input starts a new session without replaying past commands. Side effects
+already performed by the timed-out command are not undone. Selecting a language
+explicitly (for example, `run -i -l python`) disables automatic language
+detection until you enable it with `:detect on`.
 
 ```
 $ run go
