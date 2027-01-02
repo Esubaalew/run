@@ -14,6 +14,7 @@ Nothing yet.
 
 ### Fixed
 
+- Serialize persistent build-cache updates across processes and publish the index atomically; recover malformed indexes from existing cached binaries.
 - Drain stdout and stderr while child processes execute to prevent pipe-buffer deadlocks with large output. Close inherited output pipes when the direct child exits or times out, avoiding lingering output readers during repeated watch runs.
 - Keep Python REPL state in a persistent interpreter instead of replaying earlier snippets, so file writes and other side effects happen only once.
 - Enforce Python REPL timeouts and restart the interpreter with a clean session afterward, without replaying prior inputs.

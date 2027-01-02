@@ -57,6 +57,7 @@
 - **Reliable process output and timeouts** — large stdout/stderr no longer block execution; inherited output pipes are closed when the direct child exits or times out. JSON timeouts return exit code 124.
 - **Persistent Python REPL** — inputs execute once rather than replaying previous snippets; a timeout resets the interpreter without replaying side effects.
 - **Safer CLI dispatch** — explicit script arguments stay script arguments, explicit REPL language selection is respected, reserved workflow names cannot become aliases, and unknown language version requests report an error.
+- **Consistent build cache** — concurrent Run processes no longer overwrite each other's cache index updates.
 
 See the [changelog](CHANGELOG.md) for details.
 
@@ -392,6 +393,8 @@ run examples/rust/hello.rs
 | `--json` | Emit stdout/stderr/exit/duration as a JSON envelope |
 | `--timeout <seconds>` | Kill execution after N seconds (`0` means unlimited) |
 | `--bench <N>` | Benchmark a snippet for N iterations |
+
+Set `RUN_CACHE_HOME` to a directory to keep Run cache data separate from the default platform cache. Run stores its data under the `run-kit` subdirectory.
 
 For Python, JavaScript, Go, and Rust command execution, Run captures output until the direct child exits. A timeout terminates that child, not an entire process tree; background subprocesses may keep running, but inherited output pipes are closed when Run returns.
 
