@@ -6,11 +6,21 @@ All notable changes to this project will be documented in this file. The format 
 
 Nothing yet.
 
-## [0.10.1] - 2026-10-26
+## [0.10.1] - 2027-01-02
 
 ### Changed
 
 - Crate author and Debian package maintainer contact now uses `hi@esubalew.et` instead of a personal Gmail address.
+
+### Fixed
+
+- Drain stdout and stderr while child processes execute to prevent pipe-buffer deadlocks with large output. Close inherited output pipes when the direct child exits or times out, avoiding lingering output readers during repeated watch runs.
+- Keep Python REPL state in a persistent interpreter instead of replaying earlier snippets, so file writes and other side effects happen only once.
+- Enforce Python REPL timeouts and restart the interpreter with a clean session afterward, without replaying prior inputs.
+- Respect explicit language selection in interactive mode; keep workflow names passed as arguments to explicit files or code from being interpreted as Run subcommands.
+- Reject reserved workflow names as custom language aliases and report an error for unknown languages in `--versions`.
+- Return a JSON execution envelope with exit code 124 on execution timeout when `--json` is requested.
+- Correct Debian package and checksum installation instructions; clarify Rust 2024 edition toolchain requirements.
 
 ## [0.10.0] - 2026-07-09
 

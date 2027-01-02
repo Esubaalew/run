@@ -52,6 +52,16 @@
 
 ---
 
+## What's New in 0.10.1
+
+- **Reliable process output and timeouts** — large stdout/stderr no longer block execution; inherited output pipes are closed when the direct child exits or times out. JSON timeouts return exit code 124.
+- **Persistent Python REPL** — inputs execute once rather than replaying previous snippets; a timeout resets the interpreter without replaying side effects.
+- **Safer CLI dispatch** — explicit script arguments stay script arguments, explicit REPL language selection is respected, reserved workflow names cannot become aliases, and unknown language version requests report an error.
+
+See the [changelog](CHANGELOG.md) for details.
+
+---
+
 ## What's New in 0.10
 
 - **Custom language aliases** — `run alias add`, `run alias remove`, persisted in `~/.config/run-kit/aliases.toml`. See the [aliases docs](https://run.esubalew.et/docs/advanced/aliases/).
@@ -241,13 +251,14 @@ brew install --formula https://github.com/Esubaalew/run/releases/latest/download
 <summary><strong>Debian / Ubuntu</strong></summary>
 
 ```bash
-# Debian / Ubuntu (amd64), using the v0.10.0 release.
-release=https://github.com/Esubaalew/run/releases/download/v0.10.0
-package=run-kit_0.10.0-1_amd64.deb
+# Debian / Ubuntu (amd64), using the latest published release.
+release=https://github.com/Esubaalew/run/releases/latest/download
 
-# Run in a clean directory. Install only if both downloads and verification succeed.
-curl -fLSs "$release/$package" -o "$package" &&
+# Run in a clean directory; install only after successful verification.
 curl -fLSs "$release/run-deb.sha256" -o run-deb.sha256 &&
+package=$(awk 'NF == 2 && $2 ~ /^run-kit_[0-9]+\.[0-9]+\.[0-9]+-[0-9]+_amd64\.deb$/ { print $2 }' run-deb.sha256) &&
+test -n "$package" &&
+curl -fLSs "$release/$package" -o "$package" &&
 sha256sum --check run-deb.sha256 &&
 sudo apt install "./$package"
 ```
