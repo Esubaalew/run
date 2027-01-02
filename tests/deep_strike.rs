@@ -92,13 +92,16 @@ fn snippet_lists_and_emits_template() {
 
 #[test]
 fn cache_stats_and_clear_work() {
+    let cache = tempfile::tempdir().unwrap();
     run_binary()
+        .env("RUN_CACHE_HOME", cache.path())
         .args(["cache", "--stats"])
         .assert()
         .success()
         .stdout(predicate::str::contains("entries:"));
 
     run_binary()
+        .env("RUN_CACHE_HOME", cache.path())
         .args(["cache", "--clear"])
         .assert()
         .success()

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,10 @@ struct CacheMeta {
 
 /// Return the root directory for run-kit cache data.
 pub fn root_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("RUN_CACHE_HOME").filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(path);
+        return std::path::absolute(&path).unwrap_or(path).join("run-kit");
+    }
     dirs::cache_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("run-kit")
@@ -51,7 +56,13 @@ pub fn root_dir() -> PathBuf {
 
 /// Return cache statistics from the current index.
 pub fn stats() -> Result<CacheStats> {
-    let index = read_index()?;
+    stats_at(&root_dir())
+}
+
+fn stats_at(root: &Path) -> Result<CacheStats> {
+    let mut lock = index_lock(root)?;
+    let _guard = lock.write().context("failed to lock cache index")?;
+    let index = read_index(root)?;
     let mut by_lang: HashMap<String, usize> = HashMap::new();
     let mut total = 0;
     for entry in index.entries.values() {
@@ -69,17 +80,27 @@ pub fn stats() -> Result<CacheStats> {
 
 /// Clear every persistent build cache entry.
 pub fn clear() -> Result<()> {
-    let root = root_dir();
+    clear_at(&root_dir())
+}
+
+fn clear_at(root: &Path) -> Result<()> {
+    let mut lock = index_lock(root)?;
+    let _guard = lock.write().context("failed to lock cache index")?;
     if root.exists() {
-        fs::remove_dir_all(&root)
-            .with_context(|| format!("failed to remove {}", root.display()))?;
+        fs::remove_dir_all(root).with_context(|| format!("failed to remove {}", root.display()))?;
     }
     Ok(())
 }
 
 /// Clear entries belonging to a single language namespace.
 pub fn clear_lang(lang: &str) -> Result<()> {
-    let mut index = read_index()?;
+    clear_lang_at(&root_dir(), lang)
+}
+
+fn clear_lang_at(root: &Path, lang: &str) -> Result<()> {
+    let mut lock = index_lock(root)?;
+    let _guard = lock.write().context("failed to lock cache index")?;
+    let mut index = read_index(root)?;
     let ids = index
         .entries
         .iter()
@@ -91,19 +112,25 @@ pub fn clear_lang(lang: &str) -> Result<()> {
             let _ = fs::remove_dir_all(entry_dir);
         }
     }
-    write_index(&index)
+    write_index(root, &index)
 }
 
 /// Look up a cached binary path for a language namespace and source hash.
 pub fn lookup(namespace: &str, source_hash: u64) -> Option<PathBuf> {
+    lookup_at(&root_dir(), namespace, source_hash)
+}
+
+fn lookup_at(root: &Path, namespace: &str, source_hash: u64) -> Option<PathBuf> {
     let toolchain = toolchain_fingerprint(namespace);
     let id = entry_id(namespace, source_hash, &toolchain);
-    let path = entry_path(namespace, &id);
+    let path = entry_path(root, namespace, &id);
+    let mut lock = index_lock(root).ok()?;
+    let _guard = lock.write().ok()?;
     if !path.exists() {
         return None;
     }
 
-    if let Ok(mut index) = read_index() {
+    if let Ok(mut index) = read_index(root) {
         let size = path.metadata().map(|m| m.len()).unwrap_or(0);
         index.entries.insert(
             id,
@@ -114,24 +141,36 @@ pub fn lookup(namespace: &str, source_hash: u64) -> Option<PathBuf> {
                 atime: now_secs(),
             },
         );
-        let _ = write_index(&index);
+        let _ = write_index(root, &index);
     }
     Some(path)
 }
 
 /// Store a compiled binary for a language namespace and source hash.
 pub fn store(namespace: &str, source_hash: u64, binary: &Path) -> Option<PathBuf> {
+    store_at(&root_dir(), namespace, source_hash, binary)
+}
+
+fn store_at(root: &Path, namespace: &str, source_hash: u64, binary: &Path) -> Option<PathBuf> {
     let toolchain = toolchain_fingerprint(namespace);
     let id = entry_id(namespace, source_hash, &toolchain);
-    let path = entry_path(namespace, &id);
+    let path = entry_path(root, namespace, &id);
+    let mut lock = index_lock(root).ok()?;
+    let _guard = lock.write().ok()?;
     let entry_dir = path.parent()?;
     fs::create_dir_all(entry_dir).ok()?;
-    fs::copy(binary, &path).ok()?;
+    // Publish the binary only after the copy is complete. A simultaneous
+    // compiler of the same source can reuse the already published binary.
+    if !path.exists() {
+        let temp = tempfile::NamedTempFile::new_in(entry_dir).ok()?;
+        fs::copy(binary, temp.path()).ok()?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o755));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o755)).ok()?;
+        }
+        temp.persist(&path).ok()?;
     }
 
     let size = path.metadata().map(|m| m.len()).unwrap_or(0);
@@ -147,7 +186,7 @@ pub fn store(namespace: &str, source_hash: u64, binary: &Path) -> Option<PathBuf
         let _ = fs::write(meta_path, text);
     }
 
-    if let Ok(mut index) = read_index() {
+    if let Ok(mut index) = read_index(root) {
         index.entries.insert(
             id,
             CacheIndexEntry {
@@ -158,7 +197,7 @@ pub fn store(namespace: &str, source_hash: u64, binary: &Path) -> Option<PathBuf
             },
         );
         let _ = evict_if_needed(&mut index);
-        let _ = write_index(&index);
+        let _ = write_index(root, &index);
     }
 
     Some(path)
@@ -168,7 +207,10 @@ pub fn store(namespace: &str, source_hash: u64, binary: &Path) -> Option<PathBuf
 pub fn workspace(namespace: &str, source_hash: u64) -> Result<PathBuf> {
     let toolchain = toolchain_fingerprint(namespace);
     let id = entry_id(namespace, source_hash, &toolchain);
-    let dir = root_dir()
+    let root = root_dir();
+    let mut lock = index_lock(&root)?;
+    let _guard = lock.write().context("failed to lock cache index")?;
+    let dir = root
         .join("builds")
         .join(namespace)
         .join(id)
@@ -187,39 +229,120 @@ fn entry_id(namespace: &str, source_hash: u64, toolchain: &str) -> String {
     hash.to_hex()[..16].to_string()
 }
 
-fn entry_path(namespace: &str, id: &str) -> PathBuf {
+fn entry_path(root: &Path, namespace: &str, id: &str) -> PathBuf {
     let suffix = std::env::consts::EXE_SUFFIX;
-    root_dir()
-        .join("builds")
+    root.join("builds")
         .join(namespace)
         .join(id)
         .join(format!("bin{suffix}"))
 }
 
-fn index_path() -> PathBuf {
-    root_dir().join("index.json")
+// The lock lives beside the cache root, so clearing the root never removes
+// the locked inode or creates a second, independent lock for other processes.
+fn index_lock(root: &Path) -> Result<fd_lock::RwLock<File>> {
+    let mut lock_name = root.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let path = PathBuf::from(lock_name);
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    Ok(fd_lock::RwLock::new(file))
 }
 
-fn read_index() -> Result<CacheIndex> {
-    let path = index_path();
-    if !path.exists() {
-        return Ok(CacheIndex {
-            entries: HashMap::new(),
-        });
+// All callers hold the index lock. A malformed index from an older Run
+// version can be reconstructed from published binaries without deleting them.
+fn read_index(root: &Path) -> Result<CacheIndex> {
+    let path = root.join("index.json");
+    match fs::read(&path) {
+        Ok(text) => match serde_json::from_slice(&text) {
+            Ok(index) => Ok(index),
+            Err(_) => {
+                let recovered = rebuild_index(root)?;
+                write_index(root, &recovered)?;
+                Ok(recovered)
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => rebuild_index(root),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
     }
-    let text =
-        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
-    serde_json::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
 }
 
-fn write_index(index: &CacheIndex) -> Result<()> {
-    let path = index_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
+fn rebuild_index(root: &Path) -> Result<CacheIndex> {
+    let mut index = CacheIndex {
+        entries: HashMap::new(),
+    };
+    let builds = match fs::read_dir(root.join("builds")) {
+        Ok(builds) => builds,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(index),
+        Err(err) => return Err(err.into()),
+    };
+    for namespace in builds.flatten() {
+        if !namespace.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(lang) = namespace.file_name().into_string() else {
+            continue;
+        };
+        let Ok(entries) = fs::read_dir(namespace.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            if id.len() != 16 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let path = entry_path(root, &lang, &id);
+            let Ok(metadata) = path.symlink_metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let atime = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_secs())
+                .unwrap_or(0);
+            index.entries.insert(
+                id,
+                CacheIndexEntry {
+                    lang: lang.clone(),
+                    path,
+                    size: metadata.len(),
+                    atime,
+                },
+            );
+        }
     }
-    let text = serde_json::to_string_pretty(index)?;
-    fs::write(&path, text).with_context(|| format!("failed to write {}", path.display()))
+    Ok(index)
+}
+
+fn write_index(root: &Path, index: &CacheIndex) -> Result<()> {
+    let path = root.join("index.json");
+    fs::create_dir_all(root)?;
+    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    serde_json::to_writer_pretty(&mut temp, index)?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(&path)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
 }
 
 fn evict_if_needed(index: &mut CacheIndex) -> Result<()> {
@@ -289,6 +412,88 @@ fn toolchain_fingerprint(namespace: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Invoked in separate test-harness processes by the regression below.
+    #[test]
+    fn concurrent_cache_worker() {
+        let Some(root) = std::env::var_os("RUN_TEST_CACHE_ROOT") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let worker = std::env::var("RUN_TEST_CACHE_WORKER")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let binary = root.parent().unwrap().join("source.bin");
+        for i in 0..12 {
+            let hash = worker * 12 + i;
+            let path = store_at(&root, "test", hash, &binary).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"complete binary");
+            assert_eq!(lookup_at(&root, "test", hash), Some(path));
+            assert!(stats_at(&root).unwrap().entries > 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_processes_preserve_cache_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("run-kit");
+        fs::write(temp.path().join("source.bin"), b"complete binary").unwrap();
+        let mut children = Vec::new();
+        for worker in 0..6 {
+            children.push(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "cache::tests::concurrent_cache_worker",
+                        "--nocapture",
+                    ])
+                    .env("RUN_TEST_CACHE_ROOT", &root)
+                    .env("RUN_TEST_CACHE_WORKER", worker.to_string())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for mut child in children {
+            assert!(child.wait().unwrap().success());
+        }
+        assert_eq!(stats_at(&root).unwrap().entries, 72);
+        let index: CacheIndex =
+            serde_json::from_slice(&fs::read(root.join("index.json")).unwrap()).unwrap();
+        assert_eq!(index.entries.len(), 72);
+        assert!(
+            index
+                .entries
+                .values()
+                .all(|entry| fs::read(&entry.path).unwrap() == b"complete binary")
+        );
+    }
+
+    #[test]
+    fn damaged_index_recovers_and_clear_preserves_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("run-kit");
+        let binary = temp.path().join("source.bin");
+        fs::write(&binary, b"complete binary").unwrap();
+        let a = store_at(&root, "test", 1, &binary).unwrap();
+        let b = store_at(&root, "other", 2, &binary).unwrap();
+        fs::write(root.join("index.json"), b"{broken").unwrap();
+        assert_eq!(stats_at(&root).unwrap().entries, 2);
+        assert!(
+            serde_json::from_slice::<CacheIndex>(&fs::read(root.join("index.json")).unwrap())
+                .is_ok()
+        );
+        assert_eq!(lookup_at(&root, "test", 1), Some(a.clone()));
+        clear_lang_at(&root, "test").unwrap();
+        assert!(!a.exists());
+        assert!(b.exists());
+        assert_eq!(stats_at(&root).unwrap().entries, 1);
+        clear_at(&root).unwrap();
+        assert!(!root.exists());
+        assert!(temp.path().join("run-kit.lock").is_file());
+        assert_eq!(stats_at(&root).unwrap().entries, 0);
+        assert_eq!(fs::read(binary).unwrap(), b"complete binary");
+    }
 
     #[test]
     fn entry_id_is_stable() {

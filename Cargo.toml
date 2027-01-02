@@ -56,6 +56,7 @@ syntect = "5.2"
 shell-words = "1.1"
 blake3 = "1"
 dirs = "5"
+fd-lock = "4.0.4"
 tiny_http = "0.12"
 notify-debouncer-mini = "0.4"
 
