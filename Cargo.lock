@@ -2468,6 +2468,7 @@ dependencies = [
  "futures",
  "hex",
  "indexmap",
+ "libc",
  "notify",
  "notify-debouncer-mini",
  "once_cell",
@@ -2493,6 +2494,7 @@ dependencies = [
  "wasmtime-wasi",
  "wat",
  "which",
+ "windows-sys 0.61.2",
  "wit-parser 0.217.1",
 ]
 

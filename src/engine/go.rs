@@ -9,8 +9,8 @@ use tempfile::{Builder, TempDir};
 
 use super::{
     ExecutionOutcome, ExecutionPayload, LanguageEngine, LanguageSession, cache_store,
-    execution_timeout, hash_source, perf_record, run_version_command, try_cached_execution,
-    wait_with_timeout,
+    execution_timeout, hash_source, perf_record, run_version_command, run_with_timeout,
+    try_cached_execution,
 };
 
 pub struct GoEngine {
@@ -61,10 +61,7 @@ impl GoEngine {
         args: &[String],
     ) -> Result<std::process::Output> {
         let mut cmd = Command::new(binary);
-        cmd.arg("run")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env("GO111MODULE", "off");
+        cmd.arg("run").env("GO111MODULE", "off");
         cmd.stdin(Stdio::inherit());
 
         if let Some(parent) = source.parent() {
@@ -78,14 +75,7 @@ impl GoEngine {
         } else {
             cmd.arg(source).args(args);
         }
-        let child = cmd.spawn().with_context(|| {
-            format!(
-                "failed to invoke {} to run {}",
-                binary.display(),
-                source.display()
-            )
-        })?;
-        wait_with_timeout(child, execution_timeout())
+        run_with_timeout(&mut cmd, execution_timeout(), None)
     }
 }
 
@@ -179,18 +169,8 @@ impl LanguageEngine for GoEngine {
             let cached_bin =
                 cache_store("go-file", src_hash, &bin_path).unwrap_or(bin_path.clone());
             let mut run_cmd = Command::new(&cached_bin);
-            run_cmd
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .stdin(Stdio::inherit());
-            let child = run_cmd.spawn().with_context(|| {
-                format!(
-                    "failed to execute compiled Go binary {}",
-                    cached_bin.display()
-                )
-            })?;
-            let output = wait_with_timeout(child, execution_timeout())?;
+            run_cmd.args(args).stdin(Stdio::inherit());
+            let output = run_with_timeout(&mut run_cmd, execution_timeout(), None)?;
             return Ok(ExecutionOutcome {
                 language: self.id().to_string(),
                 exit_code: output.status.code(),
@@ -273,18 +253,8 @@ impl LanguageEngine for GoEngine {
             cache_store("go", h, &bin_path);
 
             let mut run_cmd = Command::new(&bin_path);
-            run_cmd
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .stdin(Stdio::inherit());
-            let child = run_cmd.spawn().with_context(|| {
-                format!(
-                    "failed to execute compiled Go binary {}",
-                    bin_path.display()
-                )
-            })?;
-            let output = wait_with_timeout(child, execution_timeout())?;
+            run_cmd.args(args).stdin(Stdio::inherit());
+            let output = run_with_timeout(&mut run_cmd, execution_timeout(), None)?;
 
             drop(temp_dir);
             return Ok(ExecutionOutcome {

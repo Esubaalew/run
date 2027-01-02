@@ -26,7 +26,7 @@ mod zig;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -217,75 +217,240 @@ pub fn execution_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-    pipe: Option<R>,
-    name: &'static str,
-) -> Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>> {
-    pipe.map(|mut r| {
-        std::thread::Builder::new()
-            .name(name.into())
-            .spawn(move || {
-                let mut buf = Vec::new();
-                r.read_to_end(&mut buf)?;
-                Ok(buf)
-            })
-            .expect("failed to spawn pipe reader thread")
-    })
+/// Execute a command with captured stdout/stderr and an execution timeout.
+/// If provided, source is fed via a temporary file followed by EOF; this avoids
+/// writing to a full stdin pipe before the timeout can begin.
+pub fn run_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    source: Option<&str>,
+) -> Result<Output> {
+    let input = if let Some(source) = source {
+        let mut input = tempfile::tempfile().context("create stdin source file")?;
+        input.write_all(source.as_bytes())?;
+        if !source.ends_with('\n') {
+            input.write_all(b"\n")?;
+        }
+        input.seek(SeekFrom::Start(0))?;
+        Some(input)
+    } else {
+        None
+    };
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if let Some(input) = input {
+        cmd.stdin(Stdio::from(input));
+    }
+    let spawned = cmd
+        .spawn()
+        .with_context(|| format!("failed to start {}", cmd.get_program().to_string_lossy()));
+    // Drop the Command's own descriptor copies, including on spawn failure.
+    cmd.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    if source.is_some() {
+        cmd.stdin(Stdio::inherit());
+    }
+    wait_with_timeout(spawned?, timeout)
 }
 
-/// Wait for a child process with a timeout. Kills the process if it exceeds the limit.
-/// Returns the Output on success, or an error on timeout.
-pub fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<std::process::Output> {
-    // Spawn reader threads to drain stdout and stderr concurrently, preventing
-    // the child process from blocking on full OS pipe buffers (>64KB).
-    let stdout_handle = spawn_reader(child.stdout.take(), "stdout-reader");
-    let stderr_handle = spawn_reader(child.stderr.take(), "stderr-reader");
+// Poll pipe readiness rather than blocking a Rust worker on read_to_end. There
+// is exactly one reader per captured pipe, so a Windows peek followed by a
+// bounded read cannot race with another local reader.
+#[cfg(unix)]
+mod pipe_readiness {
+    use std::io::{self, Read};
+    use std::os::fd::AsRawFd;
 
+    pub(super) trait Pipe: Read + AsRawFd {}
+    impl<T: Read + AsRawFd> Pipe for T {}
+
+    pub(super) fn prepare(pipe: &impl Pipe) -> io::Result<()> {
+        let fd = pipe.as_raw_fd();
+        // SAFETY: fd is a live borrowed pipe descriptor; fcntl does not take ownership.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn available(pipe: &impl Pipe) -> io::Result<usize> {
+        let mut bytes: libc::c_int = 0;
+        loop {
+            // SAFETY: FIONREAD writes one c_int into a valid pointer; fd is live.
+            if unsafe { libc::ioctl(pipe.as_raw_fd(), libc::FIONREAD, &mut bytes) } != -1 {
+                return Ok(bytes.max(0) as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod pipe_readiness {
+    use std::io::{self, Read};
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    pub(super) trait Pipe: Read + AsRawHandle {}
+    impl<T: Read + AsRawHandle> Pipe for T {}
+
+    pub(super) fn prepare(_pipe: &impl Pipe) -> io::Result<()> {
+        Ok(())
+    }
+
+    pub(super) fn available(pipe: &impl Pipe) -> io::Result<usize> {
+        let mut bytes = 0u32;
+        // SAFETY: the handle is borrowed and live; only the byte-count output
+        // pointer is non-null and points to an initialized u32.
+        let ok = unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle().cast(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut bytes,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error().is_some_and(|code| {
+                code == ERROR_BROKEN_PIPE as i32 || code == ERROR_PIPE_NOT_CONNECTED as i32
+            }) {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        Ok(bytes as usize)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod pipe_readiness {
+    use std::io::{self, Read};
+    pub(super) trait Pipe: Read {}
+    impl<T: Read> Pipe for T {}
+    pub(super) fn prepare(_pipe: &impl Pipe) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "timeout-aware capture requires Unix or Windows",
+        ))
+    }
+    pub(super) fn available(_pipe: &impl Pipe) -> io::Result<usize> {
+        Ok(0)
+    }
+}
+
+fn available(pipe: Option<&impl pipe_readiness::Pipe>) -> std::io::Result<usize> {
+    pipe.map_or(Ok(0), pipe_readiness::available)
+}
+
+fn drain_available(
+    pipe: Option<&mut impl pipe_readiness::Pipe>,
+    output: &mut Vec<u8>,
+    mut count: usize,
+) -> std::io::Result<usize> {
+    let Some(pipe) = pipe else {
+        return Ok(0);
+    };
+    let mut buffer = [0u8; 8192];
+    let initial = count;
+    while count > 0 {
+        let limit = count.min(buffer.len());
+        match pipe.read(&mut buffer[..limit]) {
+            Ok(0) => break,
+            Ok(read) => {
+                output.extend_from_slice(&buffer[..read]);
+                count -= read;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(initial - count)
+}
+
+/// Wait for a child process while draining stdout and stderr without reader
+/// threads. This retains the original public API. The timeout kills and reaps
+/// the direct child, not descendants. On direct-child exit, drain the bytes
+/// already buffered and close the readers, so an inherited handle cannot delay
+/// the result or continue accumulating memory or temporary output files.
+pub fn wait_with_timeout(mut child: Child, timeout: Duration) -> Result<Output> {
     let start = Instant::now();
     let poll_interval = Duration::from_millis(10);
+    // Drop any pipe-owned stdin so a child waiting for EOF can complete. A
+    // caller supplying data can take the ChildStdin before calling this helper.
+    drop(child.stdin.take());
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
 
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if !timeout.is_zero() && start.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait(); // reap
-                    bail!(
-                        "Execution timed out after {}",
-                        if timeout.as_secs() > 0 {
-                            format!("{}s", timeout.as_secs())
-                        } else {
-                            format!("{:?}", timeout)
-                        }
-                    );
-                }
-                std::thread::sleep(poll_interval);
-            }
-            Err(e) => return Err(e.into()),
+    let result = (|| -> Result<Output> {
+        if let Some(pipe) = &stdout_pipe {
+            pipe_readiness::prepare(pipe)?;
         }
-    };
-
-    // Child process exited within the timeout limit. Join the reader threads
-    // to collect complete stdout and stderr without truncation.
-    let stdout = match stdout_handle {
-        Some(h) => h
-            .join()
-            .map_err(|_| anyhow::anyhow!("stdout reader thread panicked"))??,
-        None => Vec::new(),
-    };
-    let stderr = match stderr_handle {
-        Some(h) => h
-            .join()
-            .map_err(|_| anyhow::anyhow!("stderr reader thread panicked"))??,
-        None => Vec::new(),
-    };
-
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
+        if let Some(pipe) = &stderr_pipe {
+            pipe_readiness::prepare(pipe)?;
+        }
+        loop {
+            if let Some(status) = child.try_wait()? {
+                // Snapshot both pipe sizes after the direct child exits. Draining
+                // until EOF could wait forever for a descendant holding a writer.
+                let stdout_len = available(stdout_pipe.as_ref())?;
+                let stderr_len = available(stderr_pipe.as_ref())?;
+                drain_available(stdout_pipe.as_mut(), &mut stdout, stdout_len)?;
+                drain_available(stderr_pipe.as_mut(), &mut stderr, stderr_len)?;
+                return Ok(Output {
+                    status,
+                    stdout,
+                    stderr,
+                });
+            }
+            if !timeout.is_zero() && start.elapsed() >= timeout {
+                bail!(
+                    "Execution timed out after {}",
+                    if timeout.as_secs() > 0 {
+                        format!("{}s", timeout.as_secs())
+                    } else {
+                        format!("{:?}", timeout)
+                    }
+                );
+            }
+            // Bound each drain pass and alternate streams to avoid starvation
+            // and guarantee a deadline check even with continuously busy pipes.
+            const MAX_CHUNK: usize = 64 * 1024;
+            let stdout_len = available(stdout_pipe.as_ref())?.min(MAX_CHUNK);
+            let stderr_len = available(stderr_pipe.as_ref())?.min(MAX_CHUNK);
+            let read_stdout = drain_available(stdout_pipe.as_mut(), &mut stdout, stdout_len)?;
+            let read_stderr = drain_available(stderr_pipe.as_mut(), &mut stderr, stderr_len)?;
+            if read_stdout == 0 && read_stderr == 0 {
+                let sleep = if timeout.is_zero() {
+                    poll_interval
+                } else {
+                    poll_interval.min(timeout.saturating_sub(start.elapsed()))
+                };
+                std::thread::sleep(sleep);
+            }
+        }
+    })();
+    if result.is_err() {
+        // On timeout or any IO error, close both readers and always reap the
+        // direct child. Descendants can no longer keep Run's output alive.
+        drop(stdout_pipe);
+        drop(stderr_pipe);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
 }
 
 pub use bash::BashEngine;
@@ -434,7 +599,6 @@ impl ExecutionPayload {
                 args,
             }),
             InputSource::Stdin => {
-                use std::io::Read;
                 let mut buffer = String::new();
                 std::io::stdin().read_to_string(&mut buffer)?;
                 Ok(Self::Stdin { code: buffer, args })

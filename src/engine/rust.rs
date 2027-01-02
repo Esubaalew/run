@@ -9,7 +9,7 @@ use tempfile::{Builder, TempDir};
 use super::{
     ExecutionOutcome, ExecutionPayload, LanguageEngine, LanguageSession, cache_lookup, cache_store,
     compiler_command, execution_timeout, hash_source, perf_record, run_version_command,
-    try_cached_execution, wait_with_timeout,
+    run_with_timeout, try_cached_execution,
 };
 
 pub struct RustEngine {
@@ -169,12 +169,8 @@ impl RustEngine {
 
     fn run_binary(&self, binary: &Path, args: &[String]) -> Result<std::process::Output> {
         let mut cmd = Command::new(binary);
-        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
-        cmd.stdin(Stdio::inherit());
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("failed to execute compiled binary {}", binary.display()))?;
-        wait_with_timeout(child, execution_timeout())
+        cmd.args(args).stdin(Stdio::inherit());
+        run_with_timeout(&mut cmd, execution_timeout(), None)
     }
 
     fn write_inline_source(&self, code: &str, dir: &Path) -> Result<PathBuf> {
