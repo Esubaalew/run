@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::mpsc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use anyhow::{Context, Result};
 
@@ -148,6 +148,7 @@ fn show_versions(registry: &LanguageRegistry, language: Option<LanguageSpec>) ->
     let mut missing = 0u32;
 
     let mut languages: Vec<String> = if let Some(lang) = language {
+        ensure_known_language(&lang, registry)?;
         vec![lang.canonical_id().to_string()]
     } else {
         registry
@@ -230,14 +231,26 @@ fn execute_once(spec: ExecutionSpec, registry: &LanguageRegistry) -> Result<i32>
         return Err(e.context(format!("{display} is not available")));
     }
 
+    let started = Instant::now();
     let outcome = match engine.execute(&payload) {
         Ok(outcome) => outcome,
         Err(err) if err.to_string().contains("Execution timed out") => {
-            eprintln!(
+            let message = format!(
                 "[run] Execution timed out after {}s",
                 crate::runtime::timeout_secs()
             );
-            return Ok(124);
+            if !spec.json {
+                eprintln!("{message}");
+                return Ok(124);
+            }
+            crate::engine::ExecutionOutcome {
+                language: engine.id().to_string(),
+                exit_code: Some(124),
+                // The engine's timeout error does not retain partial output.
+                stdout: String::new(),
+                stderr: message,
+                duration: started.elapsed(),
+            }
         }
         Err(err) => return Err(err),
     };

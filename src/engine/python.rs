@@ -1,9 +1,11 @@
-use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
 use tempfile::{Builder, TempDir};
 
 use super::{
@@ -106,13 +108,85 @@ impl LanguageEngine for PythonEngine {
     }
 }
 
+#[derive(Deserialize)]
+struct WorkerReply {
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+struct PythonWorker {
+    child: Child,
+    stdin: ChildStdin,
+    replies: Receiver<std::io::Result<String>>,
+}
+
+impl PythonWorker {
+    fn start(executable: &Path, directory: &Path) -> Result<Self> {
+        let mut child = Command::new(executable)
+            .arg("-u")
+            .arg("-c")
+            .arg(include_str!("python_worker.py"))
+            .current_dir(directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .context("failed to start persistent Python interpreter")?;
+
+        let stdin = child.stdin.take().context("missing Python worker stdin")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("missing Python worker stdout")?;
+        let (sender, replies) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if sender.send(Ok(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = sender.send(Err(err));
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            replies,
+        })
+    }
+
+    fn send(&mut self, code: &str) -> Result<()> {
+        serde_json::to_writer(&mut self.stdin, code)?;
+        self.stdin.write_all(b"\n")?;
+        self.stdin.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for PythonWorker {
+    fn drop(&mut self) {
+        // Do not leave an interpreter running after reset, timeout, or shutdown.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 struct PythonSession {
     executable: PathBuf,
+    // Field order ensures the worker is stopped before its temporary directory is removed.
+    worker: Option<PythonWorker>,
     dir: TempDir,
-    source_path: PathBuf,
-    statements: Vec<String>,
-    previous_stdout: String,
-    previous_stderr: String,
 }
 
 impl PythonSession {
@@ -121,101 +195,94 @@ impl PythonSession {
             .prefix("run-python-repl")
             .tempdir()
             .context("failed to create temporary directory for python repl")?;
-        let source_path = dir.path().join("session.py");
-        fs::write(&source_path, "# Python REPL session\n")
-            .with_context(|| format!("failed to initialize {}", source_path.display()))?;
-
+        let worker = PythonWorker::start(&executable, dir.path())?;
         Ok(Self {
             executable,
             dir,
-            source_path,
-            statements: Vec::new(),
-            previous_stdout: String::new(),
-            previous_stderr: String::new(),
+            worker: Some(worker),
         })
     }
 
-    fn render_source(&self) -> String {
-        let mut source = String::from("import sys\nfrom math import *\n\n");
-        for snippet in &self.statements {
-            source.push_str(snippet);
-            if !snippet.ends_with('\n') {
-                source.push('\n');
-            }
-        }
-        source
-    }
-
-    fn write_source(&self, contents: &str) -> Result<()> {
-        fs::write(&self.source_path, contents).with_context(|| {
-            format!(
-                "failed to write generated Python REPL source to {}",
-                self.source_path.display()
-            )
-        })
-    }
-
-    fn run_current(&mut self, start: Instant) -> Result<(ExecutionOutcome, bool)> {
-        let source = self.render_source();
-        self.write_source(&source)?;
-
-        let output = self.run_script()?;
-        let stdout_full = normalize_output(&output.stdout);
-        let stderr_full = normalize_output(&output.stderr);
-
-        let stdout_delta = diff_output(&self.previous_stdout, &stdout_full);
-        let stderr_delta = diff_output(&self.previous_stderr, &stderr_full);
-
-        let success = output.status.success();
-        if success {
-            self.previous_stdout = stdout_full;
-            self.previous_stderr = stderr_full;
-        }
-
-        let outcome = ExecutionOutcome {
+    fn outcome(
+        exit_code: Option<i32>,
+        stdout: String,
+        stderr: String,
+        duration: Duration,
+    ) -> ExecutionOutcome {
+        ExecutionOutcome {
             language: "python".to_string(),
-            exit_code: output.status.code(),
-            stdout: stdout_delta,
-            stderr: stderr_delta,
-            duration: start.elapsed(),
-        };
-
-        Ok((outcome, success))
-    }
-
-    fn run_script(&self) -> Result<std::process::Output> {
-        let mut cmd = Command::new(&self.executable);
-        cmd.arg(&self.source_path)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .current_dir(self.dir.path());
-        cmd.output().with_context(|| {
-            format!(
-                "failed to run python session script {} with {}",
-                self.source_path.display(),
-                self.executable.display()
-            )
-        })
-    }
-
-    fn run_snippet(&mut self, snippet: String) -> Result<ExecutionOutcome> {
-        self.statements.push(snippet);
-        let start = Instant::now();
-        let (outcome, success) = self.run_current(start)?;
-        if !success {
-            let _ = self.statements.pop();
-            let source = self.render_source();
-            self.write_source(&source)?;
+            exit_code,
+            stdout,
+            stderr,
+            duration,
         }
-        Ok(outcome)
     }
 
-    fn reset_state(&mut self) -> Result<()> {
-        self.statements.clear();
-        self.previous_stdout.clear();
-        self.previous_stderr.clear();
-        let source = self.render_source();
-        self.write_source(&source)
+    fn reset_state(&mut self) {
+        self.worker.take();
+    }
+
+    fn failed_worker(&mut self, message: String, start: Instant) -> ExecutionOutcome {
+        self.reset_state();
+        Self::outcome(
+            Some(1),
+            String::new(),
+            format!("{message}; Python session state was cleared.\n"),
+            start.elapsed(),
+        )
+    }
+
+    fn run_snippet(&mut self, code: &str) -> Result<ExecutionOutcome> {
+        let start = Instant::now();
+        let timeout = execution_timeout();
+        if self.worker.is_none() {
+            self.worker = Some(PythonWorker::start(&self.executable, self.dir.path())?);
+        }
+        let worker = self.worker.as_mut().expect("worker initialized");
+        if let Err(err) = worker.send(code) {
+            return Ok(self.failed_worker(format!("Python interpreter failed: {err}"), start));
+        }
+
+        let response = if timeout.is_zero() {
+            worker
+                .replies
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            worker
+                .replies
+                .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        };
+        match response {
+            Ok(Ok(line)) => match serde_json::from_str::<WorkerReply>(&line) {
+                Ok(reply) => Ok(Self::outcome(
+                    Some(reply.exit_code),
+                    normalize_output(&reply.stdout),
+                    normalize_output(&reply.stderr),
+                    start.elapsed(),
+                )),
+                Err(err) => Ok(self
+                    .failed_worker(format!("Invalid Python interpreter response: {err}"), start)),
+            },
+            Err(RecvTimeoutError::Timeout) => {
+                self.reset_state();
+                Ok(Self::outcome(
+                    Some(124),
+                    String::new(),
+                    format!(
+                        "Execution timed out after {}s; Python session state was cleared.\n",
+                        timeout.as_secs()
+                    ),
+                    start.elapsed(),
+                ))
+            }
+            Ok(Err(err)) => {
+                Ok(self.failed_worker(format!("Python interpreter output failed: {err}"), start))
+            }
+            Err(RecvTimeoutError::Disconnected) => Ok(
+                self.failed_worker("Python interpreter stopped unexpectedly".to_string(), start)
+            ),
+        }
     }
 }
 
@@ -227,51 +294,36 @@ impl LanguageSession for PythonSession {
     fn eval(&mut self, code: &str) -> Result<ExecutionOutcome> {
         let trimmed = code.trim();
         if trimmed.is_empty() {
-            return Ok(ExecutionOutcome {
-                language: self.language_id().to_string(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                duration: Duration::default(),
-            });
+            return Ok(Self::outcome(
+                None,
+                String::new(),
+                String::new(),
+                Duration::default(),
+            ));
         }
-
         if trimmed.eq_ignore_ascii_case(":reset") {
-            self.reset_state()?;
-            return Ok(ExecutionOutcome {
-                language: self.language_id().to_string(),
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                duration: Duration::default(),
-            });
+            self.reset_state();
+            return Ok(Self::outcome(
+                None,
+                String::new(),
+                String::new(),
+                Duration::default(),
+            ));
         }
-
         if trimmed.eq_ignore_ascii_case(":help") {
-            return Ok(ExecutionOutcome {
-                language: self.language_id().to_string(),
-                exit_code: None,
-                stdout:
-                    "Python commands:\n  :reset - clear session state\n  :help  - show this message\n"
-                        .to_string(),
-                stderr: String::new(),
-                duration: Duration::default(),
-            });
+            return Ok(Self::outcome(
+                None,
+                "Python commands:\n  :reset - clear session state\n  :help  - show this message\n"
+                    .to_string(),
+                String::new(),
+                Duration::default(),
+            ));
         }
-
-        if should_treat_as_expression(trimmed) {
-            let snippet = wrap_expression(trimmed, self.statements.len());
-            let outcome = self.run_snippet(snippet)?;
-            if outcome.exit_code.unwrap_or(0) == 0 {
-                return Ok(outcome);
-            }
-        }
-
-        let snippet = ensure_trailing_newline(code);
-        self.run_snippet(snippet)
+        self.run_snippet(code)
     }
 
     fn shutdown(&mut self) -> Result<()> {
+        self.reset_state();
         Ok(())
     }
 }
@@ -286,95 +338,6 @@ pub(super) fn resolve_python_binary() -> PathBuf {
     PathBuf::from("python3")
 }
 
-fn ensure_trailing_newline(code: &str) -> String {
-    let mut owned = code.to_string();
-    if !owned.ends_with('\n') {
-        owned.push('\n');
-    }
-    owned
-}
-
-fn wrap_expression(code: &str, index: usize) -> String {
-    // Store result in both a unique var and `_` for last-result access
-    format!(
-        "__run_value_{index} = ({code})\n_ = __run_value_{index}\nprint(repr(__run_value_{index}), flush=True)\n"
-    )
-}
-
-fn diff_output(previous: &str, current: &str) -> String {
-    if let Some(stripped) = current.strip_prefix(previous) {
-        stripped.to_string()
-    } else {
-        current.to_string()
-    }
-}
-
-fn normalize_output(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .replace("\r\n", "\n")
-        .replace('\r', "")
-}
-
-fn should_treat_as_expression(code: &str) -> bool {
-    let trimmed = code.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.contains('\n') {
-        return false;
-    }
-    if trimmed.ends_with(':') {
-        return false;
-    }
-
-    let lowered = trimmed.to_ascii_lowercase();
-    const STATEMENT_PREFIXES: [&str; 21] = [
-        "import ",
-        "from ",
-        "def ",
-        "class ",
-        "if ",
-        "for ",
-        "while ",
-        "try",
-        "except",
-        "finally",
-        "with ",
-        "return ",
-        "raise ",
-        "yield",
-        "async ",
-        "await ",
-        "assert ",
-        "del ",
-        "global ",
-        "nonlocal ",
-        "pass",
-    ];
-    if STATEMENT_PREFIXES
-        .iter()
-        .any(|prefix| lowered.starts_with(prefix))
-    {
-        return false;
-    }
-
-    if lowered.starts_with("print(") || lowered.starts_with("print ") {
-        return false;
-    }
-
-    if trimmed.starts_with("#") {
-        return false;
-    }
-
-    if trimmed.contains('=')
-        && !trimmed.contains("==")
-        && !trimmed.contains("!=")
-        && !trimmed.contains(">=")
-        && !trimmed.contains("<=")
-        && !trimmed.contains("=>")
-    {
-        return false;
-    }
-
-    true
+fn normalize_output(output: &str) -> String {
+    output.replace("\r\n", "\n").replace('\r', "")
 }

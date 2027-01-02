@@ -76,6 +76,9 @@ fn validate_alias_name(alias: &str) -> Result<String> {
     if builtin_alias_lookup(&normalized).is_some() {
         bail!("alias '{normalized}' is reserved by a built-in alias; choose a different name");
     }
+    if crate::cli::is_reserved_workflow_name(&normalized) {
+        bail!("alias '{normalized}' is reserved by a workflow command; choose a different name");
+    }
     Ok(normalized)
 }
 

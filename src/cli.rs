@@ -151,7 +151,12 @@ pub fn parse() -> Result<Command> {
     }
 
     let mut trailing = cli.args.clone();
-    if let Some(command) = parse_subcommand(&mut trailing, cli.lang.as_deref())? {
+    // Explicit code/file input takes precedence over workflow commands. The
+    // remaining positional tokens belong to the user's script, not Run.
+    if cli.code.is_none()
+        && cli.file.is_none()
+        && let Some(command) = parse_subcommand(&mut trailing, cli.lang.as_deref())?
+    {
         return Ok(command);
     }
 
@@ -163,7 +168,9 @@ pub fn parse() -> Result<Command> {
         .as_ref()
         .map(|value| LanguageSpec::new(value.to_string()));
 
-    if language.is_none()
+    if cli.code.is_none()
+        && cli.file.is_none()
+        && language.is_none()
         && let Some(candidate) = trailing.first()
         && crate::language::is_language_token(candidate)
     {
@@ -264,15 +271,17 @@ pub fn parse() -> Result<Command> {
         }
     }
 
+    // Selecting a language explicitly wins over automatic detection in
+    // both normal and forced-interactive sessions.
+    if language.is_some() {
+        detect_language = false;
+    }
+
     if cli.interactive {
         return Ok(Command::Repl {
             initial_language: language,
             detect_language,
         });
-    }
-
-    if language.is_some() && !cli.no_detect {
-        detect_language = false;
     }
 
     if let Some(source) = source {
@@ -401,6 +410,14 @@ fn split_at_double_dash(tokens: &[String]) -> (Vec<String>, Vec<String>) {
     } else {
         (tokens.to_vec(), Vec::new())
     }
+}
+
+/// Names consumed by workflow dispatch instead of positional language aliases.
+pub(crate) fn is_reserved_workflow_name(name: &str) -> bool {
+    matches!(
+        name,
+        "doctor" | "fmt" | "snippet" | "cache" | "alias" | "aliases" | "watch" | "share" | "v2"
+    )
 }
 
 fn parse_subcommand(args: &mut Vec<String>, lang: Option<&str>) -> Result<Option<Command>> {
