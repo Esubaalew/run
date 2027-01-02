@@ -1104,10 +1104,7 @@ fn should_treat_as_expression(code: &str) -> bool {
         "auto", "signed", "register", "unsigned", "short", "long", "int", "char", "float",
         "double", "_Bool",
     ];
-    if DISALLOWED_PREFIXES.iter().any(|kw| trimmed.starts_with(kw)) {
-        return false;
-    }
-    true
+    !DISALLOWED_PREFIXES.iter().any(|kw| trimmed.starts_with(kw))
 }
 
 fn wrap_expression(code: &str) -> String {
