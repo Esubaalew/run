@@ -10,7 +10,7 @@ use tempfile::{Builder, TempDir};
 
 use super::{
     ExecutionOutcome, ExecutionPayload, LanguageEngine, LanguageSession, execution_timeout,
-    run_version_command, wait_with_timeout,
+    run_version_command, run_with_timeout,
 };
 
 pub struct PythonEngine {
@@ -81,48 +81,16 @@ impl LanguageEngine for PythonEngine {
         let args = payload.args();
         let output = match payload {
             ExecutionPayload::Inline { code, .. } => {
-                cmd.arg("-c")
-                    .arg(code)
-                    .args(args)
-                    .stdin(Stdio::inherit())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let child = cmd
-                    .spawn()
-                    .with_context(|| format!("failed to start {}", self.binary().display()))?;
-                wait_with_timeout(child, timeout)?
+                cmd.arg("-c").arg(code).args(args).stdin(Stdio::inherit());
+                run_with_timeout(&mut cmd, timeout, None)?
             }
             ExecutionPayload::File { path, .. } => {
-                cmd.arg(path)
-                    .args(args)
-                    .stdin(Stdio::inherit())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let child = cmd
-                    .spawn()
-                    .with_context(|| format!("failed to start {}", self.binary().display()))?;
-                wait_with_timeout(child, timeout)?
+                cmd.arg(path).args(args).stdin(Stdio::inherit());
+                run_with_timeout(&mut cmd, timeout, None)?
             }
             ExecutionPayload::Stdin { code, .. } => {
-                cmd.arg("-")
-                    .args(args)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let mut child = cmd.spawn().with_context(|| {
-                    format!(
-                        "failed to start {} for stdin execution",
-                        self.binary().display()
-                    )
-                })?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    stdin.write_all(code.as_bytes())?;
-                    if !code.ends_with('\n') {
-                        stdin.write_all(b"\n")?;
-                    }
-                    stdin.flush()?;
-                }
-                wait_with_timeout(child, timeout)?
+                cmd.arg("-").args(args);
+                run_with_timeout(&mut cmd, timeout, Some(code))?
             }
         };
 

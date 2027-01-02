@@ -382,6 +382,8 @@ run examples/rust/hello.rs
 | `--timeout <seconds>` | Kill execution after N seconds (`0` means unlimited) |
 | `--bench <N>` | Benchmark a snippet for N iterations |
 
+For Python, JavaScript, Go, and Rust command execution, Run captures output until the direct child exits. A timeout terminates that child, not an entire process tree; background subprocesses may keep running, but inherited output pipes are closed when Run returns.
+
 ```bash
 run -l python -c "print('hello')"
 run --json python -c "print('hello')"

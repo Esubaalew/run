@@ -567,14 +567,9 @@ fn should_wrap_expression(code: &str) -> bool {
         "var ", "final ", "const ", "if ", "for ", "while ", "do ", "switch ", "return ", "throw ",
         "await ", "yield ",
     ];
-    if STATEMENT_PREFIXES
+    !STATEMENT_PREFIXES
         .iter()
         .any(|prefix| lowered.starts_with(prefix))
-    {
-        return false;
-    }
-
-    true
 }
 
 fn ensure_trailing_newline(code: &str) -> String {

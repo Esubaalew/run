@@ -988,14 +988,9 @@ fn generic_line_looks_incomplete(code: &str) -> bool {
         "return", "throw", "yield", "await", "import", "from", "export", "case", "else",
     ];
     let lowered = line.to_ascii_lowercase();
-    if PREFIXES
+    PREFIXES
         .iter()
         .any(|kw| lowered == *kw || lowered.ends_with(&format!(" {kw}")))
-    {
-        return true;
-    }
-
-    false
 }
 
 fn needs_more_input_python(code: &str) -> bool {
