@@ -653,11 +653,7 @@ fn is_item_snippet(code: &str) -> bool {
         "extern",
     ];
 
-    if keywords.iter().any(|kw| first_token.starts_with(kw)) {
-        return true;
-    }
-
-    false
+    keywords.iter().any(|kw| first_token.starts_with(kw))
 }
 
 fn should_treat_as_expression(code: &str) -> bool {

@@ -730,10 +730,7 @@ fn should_treat_as_expression(code: &str) -> bool {
     const RESERVED: [&str; 8] = [
         "if ", "for ", "switch ", "select ", "return ", "go ", "defer ", "var ",
     ];
-    if RESERVED.iter().any(|kw| trimmed.starts_with(kw)) {
-        return false;
-    }
-    true
+    !RESERVED.iter().any(|kw| trimmed.starts_with(kw))
 }
 
 fn wrap_expression(code: &str) -> String {
